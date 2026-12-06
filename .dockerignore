@@ -1,0 +1,14 @@
+.git
+.gitignore
+.venv
+venv
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+tests/
+scripts/
+data/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

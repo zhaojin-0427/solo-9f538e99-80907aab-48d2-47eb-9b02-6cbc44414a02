@@ -1,0 +1,18 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# 本地 SQLite 数据
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store

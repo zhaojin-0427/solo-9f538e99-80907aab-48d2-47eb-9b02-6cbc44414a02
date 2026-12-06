@@ -1,0 +1,19 @@
+services:
+  weaving-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: weaving-continuation:latest
+    container_name: weaving-continuation
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 工单与进度库，落在命名卷中，容器重建不丢数据
+      WEAVING_DB: /data/weaving.db
+    volumes:
+      - weaving-data:/data
+    restart: unless-stopped
+
+volumes:
+  weaving-data:
+    name: weaving-data
