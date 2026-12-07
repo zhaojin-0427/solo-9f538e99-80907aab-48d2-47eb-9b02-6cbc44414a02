@@ -10,6 +10,10 @@
   4. 断在试布内 → 拆回上一道废边再绕（拆下不回用）
   5. 断在试布内 → 报废这块再接（块数不足时给缺口）
   6. 余纱不足 → 无解缺口 + 记录保留
+  7. 报废确认以短报实际用尽点为准：错报位置退回且保留待确认/原台账，
+     正确确认从实绕点续绕并完整覆盖、可完工
+  8. 既有库历史工单核对：报废块/确认位置不符（含已完工）→ 待核、
+     详情列出证据、暂停新报数/断纱/恢复，正常工单不受影响
 任一断言失败以非零码退出。
 """
 
@@ -161,6 +165,92 @@ def main() -> int:
        and r["gap"]["details"]["gap_cm"] == 160)
     got = client.get(f"/api/orders/{r['id']}").json()
     ok("无解工单记录保留可查", any(e["type"] == "plan_failed" for e in got["events"]))
+
+    # 7. 报废确认：以短报实际用尽点为准
+    r = client.post("/api/orders", json=payload(
+        required_blocks=1,
+        cones=[{"id": "c1", "length_cm": 160}, {"id": "c2", "length_cm": 220}],
+    )).json()
+    oid5 = r["id"]
+    short = client.post(f"/api/orders/{oid5}/reports", json={"step_no": 1, "actual_cm": 60}).json()
+    ok("用尽点60触发待报废决策",
+       short["order"]["status"] == "awaiting_decision"
+       and short["order"]["pending_decision"]["at_cm"] == 60)
+    bad = client.post(f"/api/orders/{oid5}/scrap", json={"at_cm": 180, "segment_id": "s2"})
+    ok("确认位置填别处被退回(422)且不改账",
+       bad.status_code == 422 and bad.json()["error"]["code"] == "SCRAP_POSITION_MISMATCH")
+    kept = client.get(f"/api/orders/{oid5}").json()
+    ok("退回后保留待确认状态与原台账",
+       kept["status"] == "awaiting_decision" and kept["plan_rev"] == 1
+       and kept["cursor_cm"] == 60
+       and not any(s["scrapped"] for s in kept["segments"]))
+    good = client.post(f"/api/orders/{oid5}/scrap", json={}).json()
+    ok("省略位置照常办理并从实绕点60续绕",
+       good["outcome"] == "replanned"
+       and good["order"]["current_sheet"]["origin_cm"] == 60
+       and good["order"]["current_sheet"]["steps"][0]["start_cm"] == 60)
+    fin = client.post(f"/api/orders/{oid5}/reports", json={"step_no": 1, "actual_cm": 200}).json()
+    cover_min = min(w["from_cm"] for w in fin["order"]["windings"] if w["kind"] == "report")
+    cover_max = max(w["to_cm"] for w in fin["order"]["windings"] if w["kind"] == "report")
+    ok("正确确认后完工且实绕覆盖0→260无跳段",
+       fin["order"]["status"] == "completed" and cover_min == 0 and cover_max == 260,
+       f"cover={cover_min}..{cover_max}")
+
+    # 8. 既有库历史工单核对（含已完工）
+    import sqlite3
+    r = client.post("/api/orders", json=payload(
+        required_blocks=1,
+        cones=[{"id": "c1", "length_cm": 160}, {"id": "c2", "length_cm": 220}],
+    )).json()
+    oid6 = r["id"]
+    client.post(f"/api/orders/{oid6}/reports", json={"step_no": 1, "actual_cm": 60})
+    conn = sqlite3.connect(os.environ["WEAVING_DB"])
+    conn.row_factory = sqlite3.Row
+    try:
+        segs = client.get(f"/api/orders/{oid6}").json()["segments"]
+        uid_s2 = next(s["uid"] for s in segs if s["id"] == "s2")
+        with conn:
+            conn.execute(
+                "UPDATE segments SET scrapped=1, scrap_reason='forced-joint@180cm' WHERE uid=?",
+                (uid_s2,),
+            )
+            conn.execute("UPDATE orders SET status='completed', cursor_cm=260, plan_rev=2, "
+                         "decision_json=NULL WHERE id=?", (oid6,))
+            now = "2026-01-01T00:00:00Z"
+            max_seq = conn.execute(
+                "SELECT COALESCE(MAX(seq),0)+1 s FROM events WHERE order_id=?", (oid6,)
+            ).fetchone()["s"]
+            conn.execute(
+                "INSERT INTO plan_revisions (order_id, rev, reason, origin_cm, "
+                "origin_seam_required, created_at) VALUES (?,2,'scrap',180,1,?)", (oid6, now)
+            )
+            conn.execute(
+                "INSERT INTO events (order_id, seq, type, payload_json, created_at) VALUES (?,?,?,?,?)",
+                (oid6, max_seq, "scrap",
+                 '{"segment_uid":"%s","segment_name":"试布B","at_cm":180,'
+                 '"context":"forced_joint_decision"}' % uid_s2, now),
+            )
+    finally:
+        conn.close()
+    c2 = TestClient(create_app())  # 重新建 app = 模拟重启，触发历史核对
+    detail = c2.get(f"/api/orders/{oid6}").json()
+    finding = (detail.get("pending_verification") or {}).get("findings", [{}])[0]
+    ok("历史完工单报废确认不符被标待核",
+       detail["status"] == "pending_verification"
+       and finding.get("exhaustion_point_cm") == 60
+       and finding.get("wrong_position_cm") == 180
+       and finding.get("wrongly_scrapped_segment_id") == "s2",
+       str(finding))
+    paused = c2.post(f"/api/orders/{oid6}/breaks", json={"step_no": 1, "wound_cm": 10})
+    ok("待核单暂停断纱/报数",
+       paused.status_code == 409
+       and paused.json()["error"]["code"] == "ORDER_PENDING_VERIFICATION"
+       and c2.post(f"/api/orders/{oid6}/reports",
+                   json={"step_no": 2, "actual_cm": 10}).status_code == 409)
+    normal = c2.post("/api/orders", json=payload()).json()
+    ok("正常工单不受待核影响",
+       c2.post(f"/api/orders/{normal['id']}/reports",
+               json={"step_no": 1, "actual_cm": 140}).status_code == 200)
 
     print(f"\nSELFCHECK OK — {passed} 项关键断言全部通过。DB={os.environ['WEAVING_DB']}")
     return 0

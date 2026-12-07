@@ -89,10 +89,23 @@ class RewindIn(BaseModel):
 
 
 class ScrapIn(BaseModel):
-    model_config = ConfigDict(json_schema_extra={"example": {"segment_id": "s1", "reason": "断纱报废"}})
+    model_config = ConfigDict(
+        json_schema_extra={"example": {"segment_id": "s1", "reason": "自测报废"}}
+    )
 
     segment_id: Optional[str] = Field(
-        default=None, description="要报废的试布段 id（业务 id 或服务端 uid）；缺省按当前游标定位"
+        default=None,
+        description=(
+            "要报废的试布段 id（业务 id 或服务端 uid）。可省略：省略时按短报记录的实际用尽点定位应报废试布；"
+            "提供时必须与用尽点所在试布一致，否则退回且不落账"
+        ),
     )
-    at_cm: Optional[StrictInt] = Field(default=None, ge=0, description="报废块内坐标；缺省用当前游标")
+    at_cm: Optional[StrictInt] = Field(
+        default=None,
+        ge=0,
+        description=(
+            "报废确认位置（整厘米）。可省略：省略时取短报记录的实际用尽点；"
+            "提供时必须等于实际用尽点，否则退回且保留待确认状态"
+        ),
+    )
     reason: Optional[str] = None

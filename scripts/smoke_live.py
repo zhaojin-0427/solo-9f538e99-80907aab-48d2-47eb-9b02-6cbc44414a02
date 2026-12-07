@@ -78,6 +78,30 @@ def main() -> int:
         assert rw["outcome"] == "replanned" and rw["rewind"]["removed_cm"] == 40
         print(f"[ok] 断纱拆回: 回退到 {rw['rewind']['to_cm']}cm, 拆下 {rw['rewind']['removed_cm']}cm 不回用")
 
+        # 报废确认：以短报实际用尽点为准，错报位置退回
+        scrap_payload = dict(payload, required_blocks=1,
+                             cones=[{"id": "c1", "length_cm": 160},
+                                    {"id": "c2", "length_cm": 220}])
+        o4 = cli.post("/api/orders", json=scrap_payload).raise_for_status().json()
+        b = cli.post(f"/api/orders/{o4['id']}/reports",
+                     json={"step_no": 1, "actual_cm": 60}).json()
+        assert b["order"]["status"] == "awaiting_decision"
+        bad = cli.post(f"/api/orders/{o4['id']}/scrap",
+                       json={"at_cm": 180, "segment_id": "s2"})
+        assert bad.status_code == 422
+        assert bad.json()["error"]["code"] == "SCRAP_POSITION_MISMATCH"
+        print(f"[ok] 确认位置 180 与用尽点 60 不符 -> 422 退回")
+        kept = cli.get(f"/api/orders/{o4['id']}").json()
+        assert kept["status"] == "awaiting_decision" and kept["cursor_cm"] == 60
+        assert not any(s["scrapped"] for s in kept["segments"])
+        good = cli.post(f"/api/orders/{o4['id']}/scrap", json={}).raise_for_status().json()
+        assert good["outcome"] == "replanned"
+        assert good["order"]["current_sheet"]["origin_cm"] == 60
+        fin = cli.post(f"/api/orders/{o4['id']}/reports",
+                       json={"step_no": 1, "actual_cm": 200}).json()
+        assert fin["order"]["status"] == "completed"
+        print("[ok] 省略位置照常办理：报废 S1 并从实绕点 60 续绕完工")
+
     print("SMOKE OK")
     return 0
 

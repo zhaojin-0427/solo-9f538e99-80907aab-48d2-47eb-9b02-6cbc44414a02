@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 
 import pytest
@@ -453,6 +454,346 @@ def test_rewind_without_preceding_waste_conflicts(client: TestClient):
     r = client.post(f"/api/orders/{oid}/breaks/{inc_id}/scrap")
     assert r.status_code == 200
     assert r.json()["outcome"] in ("replanned", "no_solution")
+
+
+# ---------------------------------------------------------------------------
+# 报废确认：以短报实际用尽点为准，错报退回，历史工单核对 / 待核
+# ---------------------------------------------------------------------------
+
+
+def test_scrap_confirm_omitted_fields_uses_actual_exhaustion_point(client: TestClient):
+    """确认时省略位置/段号：按短报用尽点照常办理，并从实绕点续绕。"""
+    payload = base_payload(required_blocks=1, cones=[{"id": "c1", "length_cm": 160},
+                                                    {"id": "c2", "length_cm": 220}])
+    order = create_order(client, payload)
+    oid = order["id"]
+    post_report(client, oid, 1, 60)  # 用尽点 60 在试布 S1 [20,120)
+
+    r = client.post(f"/api/orders/{oid}/scrap", json={})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["outcome"] == "replanned"
+    assert body["scrap"]["at_cm"] == 60
+    assert body["scrap"]["segment_uid"] == order["segments"][1]["uid"]
+    assert body["verified_from_report"]["actual_exhaustion_cm"] == 60
+    assert body["order"]["status"] == "in_progress"
+    sheet = body["order"]["current_sheet"]
+    assert sheet["origin_cm"] == 60
+    assert sheet["steps"][0]["start_cm"] == 60
+    assert sheet["steps"][0]["end_cm"] == 260
+    legal_sheet_check(body["order"])
+
+
+def test_scrap_confirm_wrong_position_rejected_and_state_kept(client: TestClient):
+    """确认时填了别处的位置：退回，保留待确认状态与原台账（不报废、不续绕）。"""
+    payload = base_payload(required_blocks=1, cones=[{"id": "c1", "length_cm": 160},
+                                                    {"id": "c2", "length_cm": 220}])
+    order = create_order(client, payload)
+    oid = order["id"]
+    post_report(client, oid, 1, 60)
+
+    before = client.get(f"/api/orders/{oid}").json()
+    assert before["status"] == "awaiting_decision"
+    assert before["cursor_cm"] == 60
+
+    # 填 S2 内的 180：位置既不是用尽点 60，也不是待报废块 S1
+    r = client.post(f"/api/orders/{oid}/scrap", json={"at_cm": 180})
+    assert r.status_code == 422
+    err = r.json()["error"]
+    assert err["code"] == "SCRAP_POSITION_MISMATCH"
+    assert err["details"]["given_at_cm"] == 180
+    assert err["details"]["actual_exhaustion_cm"] == 60
+
+    after = client.get(f"/api/orders/{oid}").json()
+    assert after["status"] == "awaiting_decision"
+    assert after["plan_rev"] == before["plan_rev"]
+    assert after["cursor_cm"] == before["cursor_cm"]
+    assert len(after["reports"]) == len(before["reports"])
+    assert len(after["windings"]) == len(before["windings"])
+    assert sum(1 for s in after["segments"] if s["scrapped"]) == 0
+    assert after["pending_decision"]["at_cm"] == 60
+
+    # 再换一个“别处”的段号 S2（位置仍取用尽点）也应退回
+    r = client.post(f"/api/orders/{oid}/scrap", json={"segment_id": "s2"})
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "SCRAP_TARGET_MISMATCH"
+    after2 = client.get(f"/api/orders/{oid}").json()
+    assert after2["status"] == "awaiting_decision"
+    assert sum(1 for s in after2["segments"] if s["scrapped"]) == 0
+
+    # 用正确位置（= 用尽点）照常办理
+    r = client.post(f"/api/orders/{oid}/scrap", json={"at_cm": 60, "segment_id": "s1"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["outcome"] == "replanned"
+    assert body["order"]["segments"][1]["scrapped"] is True
+    assert body["order"]["current_sheet"]["steps"][0]["start_cm"] == 60
+
+
+def test_scrap_confirm_wrong_block_rejected(client: TestClient):
+    """位置对、段号错：退回且不落账，保留待确认。"""
+    payload = base_payload(required_blocks=1, cones=[{"id": "c1", "length_cm": 160},
+                                                    {"id": "c2", "length_cm": 220}])
+    order = create_order(client, payload)
+    oid = order["id"]
+    post_report(client, oid, 1, 60)
+
+    r = client.post(f"/api/orders/{oid}/scrap", json={"at_cm": 60, "segment_id": "s2"})
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "SCRAP_TARGET_MISMATCH"
+    detail = client.get(f"/api/orders/{oid}").json()
+    assert detail["status"] == "awaiting_decision"
+    assert sum(1 for s in detail["segments"] if s["scrapped"]) == 0
+
+
+def test_scrap_confirm_no_plan_keeps_confirmed_scrap_and_gap(client: TestClient):
+    """正确确认后算不出新单：报废与缺口都保留（no_solution），后续新报数被拒。"""
+    order = create_order(client)  # required_blocks=2，S1/S2 两块
+    oid = order["id"]
+    post_report(client, oid, 1, 60)  # 进入 awaiting_decision
+
+    r = client.post(f"/api/orders/{oid}/scrap", json={"segment_id": "s1"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["outcome"] == "no_solution"
+    assert body["gap"]["code"] == "QUOTA_SHORT"
+    detail = client.get(f"/api/orders/{oid}").json()
+    assert detail["status"] == "no_solution"
+    assert detail["segments"][1]["scrapped"] is True
+    assert detail["gap"]["code"] == "QUOTA_SHORT"
+    assert post_report(client, oid, 2, 10).status_code == 409
+    assert len(detail["reports"]) == 1
+
+
+def test_scrap_confirm_legacy_order_multiple_short_reports(client: TestClient):
+    """旧单多次短报：按每次短报分别核对对应报废，错报退回、正确确认从实绕点续绕。"""
+    payload = base_payload(
+        required_blocks=1,
+        segments=[
+            {"id": "w0", "kind": "waste", "name": "头道废边", "length_cm": 20},
+            {"id": "s1", "kind": "sample", "name": "试布A", "length_cm": 40},
+            {"id": "w1", "kind": "waste", "name": "间隔废边", "length_cm": 20},
+            {"id": "s2", "kind": "sample", "name": "试布B", "length_cm": 40},
+            {"id": "w2", "kind": "waste", "name": "尾废边", "length_cm": 120},
+        ],
+        cones=[
+            {"id": "c1", "length_cm": 60},
+            {"id": "c2", "length_cm": 40},
+            {"id": "c3", "length_cm": 200},
+        ],
+    )
+    order = create_order(client, payload)
+    oid = order["id"]
+    assert order["status"] == "in_progress"
+
+    # 第 1 次短报：计划 60、实绕 20 → 用尽点 20（废边末端，强制接头合规）→ 自动出第 2 版
+    r = post_report(client, oid, 1, 20)
+    assert r.json()["replan"]["ok"] is True, r.text
+    # 第 2 次短报：第 2 版步骤 1 计划 40、实绕 30 → 用尽点 50（试布 A 内）→ 待报废决策
+    r = post_report(client, oid, 1, 30)
+    assert r.json()["order"]["status"] == "awaiting_decision"
+
+    detail = client.get(f"/api/orders/{oid}").json()
+    assert len(detail["exhaustion_points"]) == 2
+    assert [e["exhaustion_point_cm"] for e in detail["exhaustion_points"]] == [20, 50]
+    assert [e["global_step_no"] for e in detail["exhaustion_points"]] == [1, 4]
+    assert detail["exhaustion_points"][0]["joint_zone_kind"] == "waste"
+    assert detail["exhaustion_points"][1]["segment_name"] == "试布A"
+    assert detail["pending_decision"]["report_global_step_no"] == 4
+    assert detail["pending_decision"]["at_cm"] == 50
+
+    # 错报别处：退回，保留待确认与原台账（不得按错报位置跳过未绕经纱）
+    r = client.post(f"/api/orders/{oid}/scrap", json={"at_cm": 100})
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "SCRAP_POSITION_MISMATCH"
+    assert r.json()["error"]["details"]["actual_exhaustion_cm"] == 50
+    kept = client.get(f"/api/orders/{oid}").json()
+    assert kept["status"] == "awaiting_decision"
+    assert kept["plan_rev"] == detail["plan_rev"]
+    assert sum(1 for s in kept["segments"] if s["scrapped"]) == 0
+
+    # 省略位置/段号：按第 2 次短报的实际用尽点 50 确认报废 S1，并从 50 续绕
+    r = client.post(f"/api/orders/{oid}/scrap", json={})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["verified_from_report"]["report_global_step_no"] == 4
+    assert body["scrap"]["at_cm"] == 50
+    assert body["scrap"]["segment_uid"] == order["segments"][1]["uid"]
+    assert body["order"]["status"] == "in_progress"
+    assert body["order"]["current_sheet"]["origin_cm"] == 50
+    assert body["order"]["current_sheet"]["steps"][0]["start_cm"] == 50
+    legal_sheet_check(body["order"])
+    # 第 1 次短报的台账仍在，可查
+    assert [e["exhaustion_point_cm"] for e in body["order"]["exhaustion_points"]] == [20, 50]
+
+
+def test_scrap_confirm_old_decision_without_report_linkage(client: TestClient, db_path: str):
+    """旧库待确认单没有 report_global_step_no：按决策的用尽点定位对应短报后照常办理。"""
+    payload = base_payload(required_blocks=1, cones=[{"id": "c1", "length_cm": 160},
+                                                    {"id": "c2", "length_cm": 220}])
+    order = create_order(client, payload)
+    oid = order["id"]
+    post_report(client, oid, 1, 60)
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        with conn:
+            decision = json.loads(
+                conn.execute("SELECT decision_json FROM orders WHERE id=?", (oid,)).fetchone()[0]
+            )
+            decision.pop("report_global_step_no", None)
+            decision.pop("expected_segment_uid", None)
+            conn.execute(
+                "UPDATE orders SET decision_json=? WHERE id=?",
+                (json.dumps(decision, ensure_ascii=False), oid),
+            )
+    finally:
+        conn.close()
+
+    # 错的仍退回
+    r = client.post(f"/api/orders/{oid}/scrap", json={"at_cm": 180})
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "SCRAP_POSITION_MISMATCH"
+    # 省略位置照常办理，仍按实际用尽点 60 报废 S1 并从 60 续绕
+    r = client.post(f"/api/orders/{oid}/scrap", json={})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["scrap"]["at_cm"] == 60
+    assert body["order"]["current_sheet"]["origin_cm"] == 60
+
+
+def test_audit_legacy_bad_scrap_flags_completed_order_pending(client: TestClient, db_path: str):
+    """历史库中的完工单若报废确认与短报用尽点不符：标待核，详情列证据，暂停新操作。"""
+    order = create_order(client)
+    oid = order["id"]
+    post_report(client, oid, 1, 60)  # awaiting_decision，用尽点 60 在 S1
+
+    # 模拟旧版本误收“别处位置 180 / 误报废 S2”的确认：直接改库，模拟历史脏数据
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        with conn:
+            conn.execute("UPDATE segments SET scrapped=1, scrap_reason='forced-joint@180cm' "
+                         "WHERE order_id=? AND client_id='s2'", (oid,))
+            conn.execute(
+                "UPDATE orders SET status='completed', cursor_cm=260, plan_rev=2, "
+                "decision_json=NULL WHERE id=?", (oid,)
+            )
+            now = "2026-01-01T00:00:00Z"
+            max_seq = conn.execute(
+                "SELECT COALESCE(MAX(seq),0)+1 s FROM events WHERE order_id=?", (oid,)
+            ).fetchone()["s"]
+            conn.execute(
+                "INSERT INTO plan_revisions (order_id, rev, reason, origin_cm, origin_seam_required, created_at) "
+                "VALUES (?,2,'scrap',180,1,?)", (oid, now)
+            )
+            conn.execute(
+                "INSERT INTO events (order_id, seq, type, payload_json, created_at) VALUES (?,?,?,?,?)",
+                (oid, max_seq, "scrap",
+                 '{"segment_uid":"%s","segment_name":"试布B","at_cm":180,"context":"forced_joint_decision"}'
+                 % order["segments"][3]["uid"], now),
+            )
+    finally:
+        conn.close()
+
+    # 新 app 实例启动即核对既有库（含已显示完工的）
+    app2 = create_app()
+    c2 = TestClient(app2)
+    detail = c2.get(f"/api/orders/{oid}").json()
+    assert detail["status"] == "pending_verification"
+    assert detail["pending_verification"]["previous_status"] == "completed"
+    finding = detail["pending_verification"]["findings"][0]
+    assert finding["exhaustion_point_cm"] == 60
+    assert finding["confirmed_position_cm"] == 180
+    assert finding["wrong_position_cm"] == 180
+    assert finding["wrongly_scrapped_segment_id"] == "s2"
+    assert finding["expected_scrap_segment_id"] == "s1"
+    assert "SCRAP_BLOCK_MISMATCH" in finding["issues"] or "WRONGLY_SCRAPPED" in finding["issues"]
+    assert "用尽点 60 cm" in finding["summary"] and "误报废试布「试布B」" in finding["summary"]
+    assert detail["segments"][3]["scrapped"] is True  # 原台账不动
+    assert any(e["type"] == "order_flagged_pending_verification" for e in detail["events"])
+
+    # 待核单暂停新报数、断纱及恢复
+    assert post_report(c2, oid, 1, 60).json()["duplicate"] is True  # 已有实绕可查
+    assert post_report(c2, oid, 2, 10).status_code == 409
+    assert post_report(c2, oid, 2, 10).json()["error"]["code"] == "ORDER_PENDING_VERIFICATION"
+    r = c2.post(f"/api/orders/{oid}/breaks", json={"step_no": 1, "wound_cm": 10})
+    assert r.status_code == 409 and r.json()["error"]["code"] == "ORDER_PENDING_VERIFICATION"
+    r = c2.post(f"/api/orders/{oid}/scrap", json={})
+    assert r.status_code == 409 and r.json()["error"]["code"] == "ORDER_PENDING_VERIFICATION"
+
+    # 正常工单不受影响
+    normal = create_order(c2)
+    assert c2.get(f"/api/orders/{normal['id']}").json()["status"] == "in_progress"
+    assert post_report(c2, normal["id"], 1, 140).status_code == 200
+
+
+def test_audit_legacy_wrong_rewind_position_flags_pending(client: TestClient, db_path: str):
+    """历史库中“确认位置与短报用尽点不符”（如从别处续绕）也会被核出。"""
+    payload = base_payload(required_blocks=1, cones=[{"id": "c1", "length_cm": 160},
+                                                    {"id": "c2", "length_cm": 220}])
+    order = create_order(client, payload)
+    oid = order["id"]
+    post_report(client, oid, 1, 60)
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        with conn:
+            # 模拟旧逻辑：确认位置填了别处的 180，却报废了用尽点所在的 S1，
+            # 并从 180 续绕完工（跳过 60→180 一段没绕的经纱）
+            conn.execute(
+                "UPDATE plan_revisions SET origin_cm=180 WHERE order_id=? AND rev=2", (oid,)
+            )
+            conn.execute("UPDATE steps SET start_cm=180 WHERE order_id=? AND rev=2", (oid,))
+            now = "2026-01-01T00:00:00Z"
+            if conn.execute(
+                "SELECT COUNT(*) c FROM plan_revisions WHERE order_id=? AND rev=2", (oid,)
+            ).fetchone()["c"] == 0:
+                # 旧逻辑确认成功后确实生成了下一版单（origin 50 来自实际用尽点 50；
+                # 之后被旧代码按请求里的 180 续绕，这里同时改写表内起点模拟该历史）
+                conn.execute(
+                    "INSERT INTO plan_revisions (order_id, rev, reason, origin_cm, "
+                    "origin_seam_required, created_at) VALUES (?,2,'scrap',180,1,?)",
+                    (oid, now),
+                )
+                max_seq = conn.execute(
+                    "SELECT COALESCE(MAX(seq),0)+1 s FROM events WHERE order_id=?", (oid,)
+                ).fetchone()["s"]
+                conn.execute(
+                    "INSERT INTO events (order_id, seq, type, payload_json, created_at) "
+                    "VALUES (?,?,?,?,?)",
+                    (oid, max_seq, "replan",
+                     '{"rev":2,"reason":"scrap","origin_cm":50,"steps":[],"joints_cm":[]}', now),
+                )
+            conn.execute("UPDATE segments SET scrapped=1, scrap_reason='forced-joint@180cm' "
+                         "WHERE order_id=? AND client_id='s1'", (oid,))
+            conn.execute("UPDATE orders SET status='completed', cursor_cm=260, "
+                         "decision_json=NULL WHERE id=?", (oid,))
+            now = "2026-01-01T00:00:00Z"
+            max_seq = conn.execute(
+                "SELECT COALESCE(MAX(seq),0)+1 s FROM events WHERE order_id=?", (oid,)
+            ).fetchone()["s"]
+            conn.execute(
+                "INSERT INTO events (order_id, seq, type, payload_json, created_at) VALUES (?,?,?,?,?)",
+                (oid, max_seq, "scrap",
+                 '{"segment_uid":"%s","segment_name":"试布A","at_cm":180,"context":"forced_joint_decision"}'
+                 % order["segments"][1]["uid"], now),
+            )
+    finally:
+        conn.close()
+
+    app2 = create_app()
+    c2 = TestClient(app2)
+    detail = c2.get(f"/api/orders/{oid}").json()
+    assert detail["status"] == "pending_verification"
+    finding = detail["pending_verification"]["findings"][0]
+    assert finding["exhaustion_point_cm"] == 60
+    assert finding["wrong_position_cm"] == 180
+    # 旧逻辑确认成功并生成下一版单时，(plan_created/replan 事件的原始 origin) 仍是
+    # 短报的 60；若表里起点被后续改到 180，则按漏绕的 180 作为错报位置标出。
+    assert "POSITION_MISMATCH" in finding["issues"] or "POSSIBLE_POSITION_MISMATCH" in finding["issues"]
 
 
 # ---------------------------------------------------------------------------

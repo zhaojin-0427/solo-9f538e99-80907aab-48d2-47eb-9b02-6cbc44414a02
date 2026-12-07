@@ -31,6 +31,11 @@ APP_DESCRIPTION = """
 * 断在试布内可「拆回上一道废边再绕」（拆下的纱不回用）或「报废这块再接」；
 * 任何重排都保证未报废试布块数 ≥ 最低交样块数；无解时返回缺口并保留全部实绕记录。
 
+报废确认（`POST /api/orders/{id}/scrap`）以**短报记录的实际用尽点**和待报废试布为准：
+省略位置/段号时照常办理；传入与短报不符的位置或段号会被退回（待确认状态与原台账不变）。
+核对发现历史报废确认与短报不符的工单（含已显示完工的）会标为 `pending_verification`
+（待核），暂停新的报数、断纱及恢复操作，详情列出用尽点、错报位置与误报废段。
+
 演示建议：打开 `/docs`，先 `POST /api/orders` 建单，再按返回的
 `current_sheet.steps` 逐步骤 `POST /api/orders/{id}/reports`。
 """
@@ -88,7 +93,10 @@ def create_app() -> FastAPI:
     )
 
     # 启动即建表（幂等），便于直接 uvicorn 与测试 TestClient 使用。
+    # 随后核对既有库中的历史工单：报废确认与短报用尽点不符的（含已完工单）
+    # 标为待核；只追加复核记录与事件，不动原台账。
     db.init_db()
+    service.audit_all_orders()
 
     @app.exception_handler(service.ApiError)
     async def api_error_handler(_: Request, exc: service.ApiError) -> JSONResponse:
@@ -183,7 +191,7 @@ def create_app() -> FastAPI:
     @app.post(
         "/api/orders/{order_id}/scrap",
         tags=["断纱恢复"],
-        summary="报废指定试布块并重排（用于提前用尽点落在合格试布内的决策）",
+        summary="报废确认：以短报实际用尽点/待报废试布为准（省略照常办理，不符退回）",
     )
     async def scrap_block(order_id: str, payload: ScrapIn) -> dict:
         return service.scrap_decision(order_id, payload)

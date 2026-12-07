@@ -115,6 +115,49 @@ curl -s -X POST http://localhost:8000/api/orders/$OID/breaks/$INCIDENT_ID/scrap
 另有 `POST /api/orders/{id}/scrap` 用于「提前用尽点被迫落在合格试布内」时的人工报废决策
 （该情形报数接口返回 `awaiting_decision` + `FORCED_JOINT_ILLEGAL` 缺口，报废后自动重排）。
 
+### 报废确认（修复后的规则）
+
+报废确认**完全以短报记录的实际用尽点和待报废试布为准**，不再采信请求里随手填的坐标：
+
+```bash
+# 短报后进入 awaiting_decision；以下请求省略位置和段号，照常按短报用尽点办理
+curl -s -X POST http://localhost:8000/api/orders/$OID/scrap \
+  -H 'Content-Type: application/json' -d '{}'
+
+# 填了别处的位置/段号 → 422 退回，不报废、不续绕，待确认状态与原台账不变
+curl -s -X POST http://localhost:8000/api/orders/$OID/scrap \
+  -H 'Content-Type: application/json' -d '{"at_cm": 180, "segment_id": "s2"}'
+# {"error":{"code":"SCRAP_POSITION_MISMATCH", ...}}
+```
+
+* `at_cm` 省略时取短报的**实际用尽点**；提供时若不等于该用尽点 → `SCRAP_POSITION_MISMATCH`（422）。
+* `segment_id` 省略时取用尽点所在的**待报废试布**；提供时若不是该块 → `SCRAP_TARGET_MISMATCH`（422）。
+* 退回时工单保持 `awaiting_decision`，`plan_rev`/`cursor_cm`/`reports`/`windings`/报废标记一律不动。
+* 正确确认后**从实绕点续绕**（不会从错报坐标起跳）；若重排无解（如报废后低于最低交样块数），
+  返回 `outcome=no_solution`，已确认的报废与缺口都保留（工单 `no_solution`）。
+* 旧 SQLite 卷中的旧单如有多次短报：按每次短报分别核对（由 `decision.report_global_step_no`
+  / 短报事件 / 版本起点定位对应关系），旧单没有该字段时按决策记录的实际用尽点匹配。
+
+### 待核（`pending_verification`）
+
+服务启动时（`create_app()`）会自动核对既有库中的**全部历史工单（含已显示完工的）**；
+读写任一工单时也会先做一次同样幂等的核对（覆盖服务运行期间外部写入的旧数据）。
+逐次短报比对「实际用尽点」与确认时落账的位置、报废块。发现不符即把工单标为
+`pending_verification`（待核），**不改动任何原有台账**，复核结果写入独立的
+`order_reviews` 表并追加 `order_flagged_pending_verification` 事件。
+
+`GET /api/orders/{id}` 的详情中：
+
+* `exhaustion_points`：每次短报的用尽点（步骤/筒序/实绕/所在段/合规接头区）；
+* `pending_verification.findings[]`：逐次短报的 `exhaustion_point_cm`、`confirmed_position_cm`、
+  `wrong_position_cm`（错报位置）、`wrongly_scrapped_segment_*`（误报废段）、
+  `expected_scrap_segment_*`（应报废段）、`issues` 与中文 `summary`；
+* 未标待核的工单该字段为 `null`。
+
+待核工单**暂停接收新的报数、断纱及恢复操作**（返回 409 `ORDER_PENDING_VERIFICATION`），
+已记录的实绕重报仍可查询（幂等返回）；正常工单不受影响。`order_reviews` 使用
+`CREATE TABLE IF NOT EXISTS`，旧库直接升级、沿用原 `weaving-data` 命名卷即可。
+
 ## API 一览
 
 | 方法与路径 | 说明 |
@@ -123,12 +166,12 @@ curl -s -X POST http://localhost:8000/api/orders/$OID/breaks/$INCIDENT_ID/scrap
 | `GET /` | 中文入口页，链接 /docs |
 | `POST /api/orders` | 建单并生成首版续绕单；参数校验失败 422；无解返回 201 + `status=no_solution` + `gap` |
 | `GET /api/orders` | 工单列表（含状态、缺口、可交块数） |
-| `GET /api/orders/{id}` | 工单全量详情：段（含坐标/报废标记）、筒（申报/已耗/余量/耗尽）、**各版续绕单**、步骤状态、reports、windings 实绕台账、incidents、events 事件流 |
+| `GET /api/orders/{id}` | 工单全量详情：段（含坐标/报废标记）、筒（申报/已耗/余量/耗尽）、**各版续绕单**、步骤状态、reports、windings 实绕台账、incidents、events 事件流、`exhaustion_points`、`pending_verification` |
 | `POST /api/orders/{id}/reports` | 按步骤号报实绕长度；同一步骤重报幂等；短于计划触发提前用尽重排 |
 | `POST /api/orders/{id}/breaks` | 登记断在试布内的断纱（`wound_cm` 与 `at_cm` 二选一） |
 | `POST /api/orders/{id}/breaks/{bid}/rewind` | 拆回上一道废边再绕（记录拆下长度，纱不回用） |
 | `POST /api/orders/{id}/breaks/{bid}/scrap` | 报废断口所在试布块并从断口重排 |
-| `POST /api/orders/{id}/scrap` | 通用报废指定块并重排（提前用尽决策用） |
+| `POST /api/orders/{id}/scrap` | 报废确认（以短报实际用尽点/待报废试布为准；省略照常办理，不符退回） |
 
 ### 缺口码（`gap.code`）
 
@@ -137,6 +180,21 @@ curl -s -X POST http://localhost:8000/api/orders/$OID/breaks/$INCIDENT_ID/scrap
 * `FORCED_JOINT_ILLEGAL`：提前用尽的强制接头点落在未报废试布内，需报废该块；
 * `NO_LEGAL_JOINT`：纱量总量够，但按筒序/筒长找不到全部合规切点（给出最远可达坐标与合规区）；
 * `EMPTY_LAYOUT` / `INTERNAL_ERROR`：输入为空或内部异常。
+
+### 报废确认错误码（422 / 409）
+
+* `SCRAP_POSITION_MISMATCH`（422）：`at_cm` 与短报记录的实际用尽点不符，已退回；
+* `SCRAP_TARGET_MISMATCH`（422）：显式 `segment_id` 不是用尽点所在的待报废试布，已退回；
+* `SCRAP_TARGET_NOT_SAMPLE`（422）：用尽点处找不到待报废试布，已退回；
+* `ALREADY_SCRAPPED`（409）：待报废块已报废，已退回；
+* `NO_PENDING_DECISION`（409）：当前没有待确认的报废决策（或无法对应到短报）；
+* `ORDER_PENDING_VERIFICATION`（409）：待核工单暂停新的报数、断纱及恢复操作。
+  以上退回都不会改动 `plan_rev`/`cursor_cm`/reports/windings/报废标记。
+
+### 工单 `status` 取值
+
+`in_progress`（可报数）、`break_open`（待处理断纱）、`awaiting_decision`（待报废确认）、
+`completed`、`no_solution`（无解但台账保留）、`pending_verification`（待核，暂停新操作）。
 
 ## 排程算法（`app/planner.py`，纯函数）
 
@@ -155,7 +213,8 @@ curl -s -X POST http://localhost:8000/api/orders/$OID/breaks/$INCIDENT_ID/scrap
 `steps`（全局步骤号 + 版内行号、区间、计划用量、接头坐标/段、状态
 `pending/active/done/broken/disabled`）、`reports`（`(order,rev,seq)` 与 `(order,global_step_no)`
 双唯一约束 → 重报只记一笔）、`windings`（每笔实绕/断前绕纱台账）、`incidents`（断纱与处理结果）、
-`events`（按工单递增序号的审计事件流）。记录只追加、不物理删除。
+`events`（按工单递增序号的审计事件流）、`order_reviews`（待核复核结果，旧库自动建表）。
+记录只追加、不物理删除。
 
 ## 目录
 
@@ -164,12 +223,12 @@ app/
   main.py        FastAPI 应用、路由、异常处理、/docs 元数据、入口页
   schemas.py     Pydantic 入参（StrictInt 整厘米、筒数 1–8、断纱位置二选一）
   planner.py     续绕排程 DP 与缺口分析（无 Web/DB 依赖，可单测）
-  db.py          SQLite schema 与连接/初始化
-  service.py     事务、状态机、幂等报数、重排、断纱恢复、序列化
-tests/           27 个 pytest 用例（planner 11 + API 端到端 16）
+  db.py          SQLite schema 与连接/初始化（含 order_reviews 待核表）
+  service.py     事务、状态机、幂等报数、重排、断纱恢复、报废确认、历史工单核对、序列化
+tests/           35 个 pytest 用例（planner 11 + API 端到端 24）
 scripts/
-  selfcheck.py   13 项关键断言的独立走查（打印续绕单）
-  smoke_live.py  对运行中服务的 HTTP 冒烟
+  selfcheck.py   21 项关键断言的独立走查（打印续绕单）
+  smoke_live.py  对运行中服务的 HTTP 冒烟（含报废确认错报退回）
 Dockerfile       python:3.11-slim + uvicorn + healthcheck
 docker-compose.yml  8000 端口 + 命名卷持久化 /data
 requirements.txt
@@ -178,8 +237,8 @@ pytest.ini
 
 ## 自测结果（交付前已实际执行）
 
-* `.venv/bin/python -m compileall app scripts tests` —— 通过。
-* `.venv/bin/python -m pytest tests/` —— **27 passed**。覆盖：
+* `python -m compileall app scripts tests` —— 通过。
+* `python -m pytest tests/` —— **35 passed**。覆盖（本次新增标 ★）：
   * 首版排程的精确 canonical 结果（140@废边 w1 / 120）、接头合规与区间覆盖；
   * 报数成功、**重复提交幂等**（reports 仅 1 笔、筒消耗不重复）、顺序/超计划/非法步骤校验；
   * 9 筒、小数厘米、空排列、负块数、断纱位置二选一等 422；
@@ -192,12 +251,46 @@ pytest.ini
   * 初始余纱不足 `YARN_SHORT gap_cm=160`；接头几何无解 `NO_LEGAL_JOINT`；
     接单时把挡路试布标记 `scrapped` 后可行；
   * SQLite 表行数核对 + 新建 `create_app()` 实例（模拟重启）能读到同一库数据；
-  * `/healthz`、`/docs`（200 Swagger 页）、`/openapi.json` 全部路由存在。
-* `.venv/bin/python scripts/selfcheck.py` —— **SELFCHECK OK，13 项断言全过**（含续绕单打印）。
+  * `/healthz`、`/docs`（200 Swagger 页）、`/openapi.json` 全部路由存在；
+  * ★ 报废确认省略位置/段号 → 按短报用尽点办理，从实绕点续绕；
+  * ★ 确认位置填别处（如 180 vs 实际 60）→ 422 退回，`awaiting_decision`、`plan_rev`、
+    `cursor_cm`、reports、windings、报废标记全部不变；
+  * ★ 位置对但段号错 → 422 退回且不落账；
+  * ★ 正确确认但重排无解 → 报废与 `QUOTA_SHORT` 缺口都保留，新报数被拒；
+  * ★ 旧单多次短报 → `exhaustion_points` 逐次列出；错报退回、正确确认按对应短报的
+    用尽点续绕；旧库无 `report_global_step_no` 的待确认单也能按决策用尽点匹配；
+  * ★ 历史完工单被误收“别处位置 + 误报废块” → 新实例启动核对后标 `pending_verification`，
+    详情列出用尽点/错报位置/误报废段，暂停报数/断纱/恢复，正常单不受影响；
+  * ★ **旧 schema（HEAD 版 db.py，无 `order_reviews` 表）建库 → 新应用直接升级读取**，
+    历史脏单被核出、原 reports/windings/报废标记均原样保留。
+* `python scripts/selfcheck.py` —— **SELFCHECK OK，21 项断言全过**（含续绕单打印）。
 * 本机用 uvicorn 真实启动服务（127.0.0.1:8011，临时 SQLite），`scripts/smoke_live.py`
-  全流程 HTTP 冒烟 **SMOKE OK**；`curl /docs` 返回 200 中文 Swagger 标题；
-  冒烟库中 9 张表均有数据、3 个工单状态符合预期。
-* `docker-compose.yml` 经 PyYAML 解析校验，服务/卷结构正确。
+  全流程 HTTP 冒烟 **SMOKE OK**（含错报位置 180 vs 实际 60 返回 422、省略位置正常续绕完工）；
+  `curl /docs` 返回 200 中文 Swagger 标题。
+* `docker-compose.yml` 经 PyYAML 解析校验，服务/卷结构正确，沿用命名卷 `weaving-data`。
+
+## 本次修复说明（报废确认）
+
+**缺陷**：短报（纱筒提前用尽）后，报废确认接口把请求里的 `at_cm`/`segment_id`（或兜底游标）
+当作确认点，既不强校验与短报实际用尽点/待报废试布一致，又按该点重排。于是：
+
+* 填了别处的位置系统也收下，报废错块，或从错误坐标续绕；
+* 换筒后从错报坐标起跳，**跳过一段没绕的经纱**，之后还能把工单报成 `completed`。
+
+**修复**：
+
+1. 报废确认先根据只追加台账（reports/steps/plan_revisions/events）找回对应那次短报，
+   以**短报的实际用尽点**和其所在待报废试布为准；请求省略 `at_cm`/`segment_id` 时照常办理。
+2. 请求给出但不符的值原样退回：`SCRAP_POSITION_MISMATCH` / `SCRAP_TARGET_MISMATCH`（422），
+   保留 `awaiting_decision`、原版本/游标、reports/windings 与报废标记，不落任何账。
+3. 正确确认后**从实绕点续绕**；重排无解仍保留已确认的报废与缺口（`no_solution`）。
+4. 旧单多次短报：`decision.report_global_step_no` 记录对应短报，配合短报事件序号与
+   版本起点逐次核对；旧库缺字段时按决策记录的实际用尽点匹配。
+5. 新增启动时历史核对：报废块/确认位置与短报不符的工单（**含已显示完工的**）标为
+   `pending_verification`，详情 `exhaustion_points` + `pending_verification.findings`
+   列出用尽点、错报位置、误报废段；原台账只读保留。待核单暂停新报数、断纱与恢复，
+   正常工单照常办理。
+6. 旧 SQLite 卷无需迁移：`order_reviews` 用 `CREATE TABLE IF NOT EXISTS` 自动建表。
 
 ## 做成了什么（对照需求）
 
@@ -211,7 +304,9 @@ pytest.ini
    或报废该块从断口再接；两条路径都重新校验交样块数与纱量/几何可行性。
 6. 任何环节无解都返回结构化中文缺口（缺块数/缺厘米/最远可达点），工单置 `no_solution`，
    工单、段、筒、版本、步骤、reports、windings、incidents、events 全部留在 SQLite。
-7. Dockerfile + docker compose（含 healthcheck 与持久卷），`/docs` 可直接交互演示；
+7. 报废确认以短报记录的实际用尽点/待报废试布为准，错报退回且不落账；历史不符的工单
+   （含已完工）标为待核并暂停新操作，详情可查用尽点、错报位置与误报废段。
+8. Dockerfile + docker compose（含 healthcheck 与持久卷），`/docs` 可直接交互演示；
    另附自检与 HTTP 冒烟脚本、本交付说明。
 
 ## 还有什么待补 / 已知限制

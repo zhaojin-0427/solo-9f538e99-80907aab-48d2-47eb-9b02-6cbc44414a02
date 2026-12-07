@@ -141,6 +141,16 @@ CREATE TABLE IF NOT EXISTS events (
     UNIQUE(order_id, seq)
 );
 
+-- 待核复核结果：历史报废确认与短报用尽点对不上时，在不动原台账的前提下留档。
+-- 单独建表（CREATE TABLE IF NOT EXISTS），旧 SQLite 卷无需 ALTER 即可平滑升级。
+CREATE TABLE IF NOT EXISTS order_reviews (
+    order_id        TEXT PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE,
+    previous_status TEXT NOT NULL,           -- 转入待核前的状态（如 completed）
+    findings_json   TEXT NOT NULL,           -- 逐次短报的比对结果
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_segments_order ON segments(order_id, ord);
 CREATE INDEX IF NOT EXISTS idx_cones_order ON cones(order_id, ord);
 CREATE INDEX IF NOT EXISTS idx_steps_order_rev ON steps(order_id, rev, seq_in_rev);
